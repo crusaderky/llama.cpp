@@ -220,16 +220,18 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
     kld.sum_nll_nll_base += nll*nll_base;
 
     max_logit += log_sum_exp;
-    double sum = 0;
+    double sum_kld = 0;
+
     // Collision probability sum_i p_base(i)*p(i): the chance that independent
-    // temperature-1 samples from the base and the candidate distribution pick the
-    // same token.  Complements "same top p", which only compares the argmax and so
-    // only describes greedy (temperature 0) decoding.  This is not measured against
-    // 100%: the reference point is the base model's self-collision
-    // sum_i p_base(i)^2, obtained by using the same model for the logits file and
-    // for --model.  A candidate that sharpens the distribution can score above that
-    // reference; the only hard bound is sqrt(sum_i p_base(i)^2 * sum_i p(i)^2).
+    // temperature-1 samples from the base and the candidate distribution pick the same
+    // token. Complements "same top p", which only compares the argmax and so only
+    // describes greedy (temperature 0) decoding.
+    // This is not measured against 100%: the reference point is the base model's
+    // self-collision sum_i p_base(i)^2, obtained by using the same model for the logits
+    // file and for --model. A candidate that sharpens the distribution can score above
+    // that reference; the only hard bound is sqrt(sum_i p_base(i)^2 * sum_i p(i)^2).
     double sum_coll = 0;
+
     int imax_base = -1;
     float p_log_base_max = 0;
     for (int i = 0; i < n_vocab; ++i) {
@@ -240,13 +242,13 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
         }
         if (p_log_base > -16.f) {
             const float p_base = expf(p_log_base);
-            sum      += p_base * (p_log_base - logits[i] + max_logit);
+            sum_kld  += p_base * (p_log_base - logits[i] + max_logit);
             // tokens skipped by the cutoff above contribute < e^-16 each
             sum_coll += p_base * expf(logits[i] - max_logit);
         }
     }
-    kld.sum_kld   += sum;
-    kld.sum_kld2  += sum*sum;
+    kld.sum_kld   += sum_kld;
+    kld.sum_kld2  += sum_kld*sum_kld;
     kld.sum_coll  += sum_coll;
     kld.sum_coll2 += sum_coll*sum_coll;
     ++kld.count;
@@ -263,7 +265,7 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
     kld.sum_p_diff4 += p_diff2*p_diff2;
     kld.max_p_diff = std::max(kld.max_p_diff, std::fabs(p_diff));
 
-    return std::make_pair(sum, p_diff);
+    return std::make_pair(sum_kld, p_diff);
 }
 
 static void process_logits(int n_vocab, const float * logits, const int * tokens, int n_token,
