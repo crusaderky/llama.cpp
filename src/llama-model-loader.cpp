@@ -1344,7 +1344,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     scale_meta = &user_scale_meta;
                 }
             }
-            if (!scale_meta && ggml_needs_scale(t_meta->type)) {
+            // a tensor read lazily is a lookup table, not a matmul weight: hy_v4_flash's
+            // per_layer_token_embd (the Engram n-gram table) is read row-wise with ggml_get_rows,
+            // which applies no scale, and the published GGUFs of that model carry none
+            if (!scale_meta && ggml_needs_scale(t_meta->type) && !(flags & TENSOR_READ_LAZY)) {
                 throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing; re-convert the model",
                     tn.str().c_str(), ggml_type_name(t_meta->type), scale_name.c_str()));
             }
@@ -1500,6 +1503,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (flags & TENSOR_READ_LAZY) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+        // recorded whether or not the lazy read was enabled: done_getting_tensors() runs its scale
+        // check over every tensor, including in the memory-fit pass, where nothing is read yet
+        lazy_tensor_names.insert(tn.str());
     }
 
     ggml_tensor t_meta = *cur;
@@ -1556,7 +1562,9 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
     for (const auto & it : ctx_map) {
         for (ggml_tensor * t = ggml_get_first_tensor(it.second.get()); t; t = ggml_get_next_tensor(it.second.get(), t)) {
-            if (!ggml_needs_scale(t->type)) {
+            // the same exception as create_tensor's: a lazily read table needs no scale (its
+            // architecture reads it with ggml_get_rows)
+            if (!ggml_needs_scale(t->type) || lazy_tensor_names.count(ggml_get_name(t)) > 0) {
                 continue;
             }
             std::string scale_name = ggml_get_name(t);
