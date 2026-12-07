@@ -116,6 +116,11 @@ struct llama_model_loader {
         std::set<std::string>                  tensors;
     } lazy;
 
+    // names of the tensors created with TENSOR_READ_LAZY, whether or not the lazy read was
+    // enabled for them: they are lookup tables read row-wise with ggml_get_rows, never matmul
+    // weights, so done_getting_tensors() must not demand a separate weight scale for them
+    mutable std::set<std::string> lazy_tensor_names;
+
     llama_files files;
     llama_ftype ftype;
     llama_fver  fver;
