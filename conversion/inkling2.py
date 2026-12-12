@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 from .base import LazyTorchTensor, ModelBase, MmprojModel, TextModel, gguf, logger
+from . import inkling2_trellis as trellis
 
 
 def _e4m3_table() -> np.ndarray:
@@ -109,8 +110,13 @@ class Inkling2Model(TextModel):
         self._packed_experts: dict[str, gguf.LazyChunkedTensor] = {}
         self._native_experts: dict[str, tuple[gguf.LazyChunkedTensor, np.ndarray]] = {}
         self._preserve_nvfp4 = ftype == gguf.LlamaFileType.GUESSED
+        # a Majorana 1 release ships its weights as trellis code streams, written as they are
+        self._trellis_dir = dir_model if trellis.is_packed(dir_model) else None
+        self._trellis: trellis.InklingPacked | None = None
+        self._trellis_coded: dict[str, tuple] = {}
+        self._trellis_rot: dict[str, tuple[int, int]] = {}
         quant_path = dir_model / "hf_quant_config.json"
-        if quant_path.is_file():
+        if quant_path.is_file() and self._trellis_dir is None:
             with open(quant_path, encoding="utf-8") as f:
                 groups = json.load(f).get("model", {}).get("parameter_groups", [])
             for group in groups:
@@ -122,6 +128,9 @@ class Inkling2Model(TextModel):
                             raise ValueError(f"Inkling2: duplicate hf_quant_config.json scheme for {name}")
                         self._expert_quant[name] = group
         super().__init__(dir_model, ftype, *args, **kwargs)
+        if self._trellis is not None:
+            # the release's quantization_config names its source checkpoint, not these tensors
+            self.hparams.pop("quantization_config", None)
         logger.warning("Inkling2: converting the text backbone only; vision and MTP tensors are skipped")
         hp = self.hparams
         for name, default in (("q_bias", False), ("o_bias", False), ("n_shared_experts", 0), ("use_value_norm_no_gamma", True), ("attn_res_normalize_values", True), ("scoring_func", "sigmoid")):
@@ -134,6 +143,88 @@ class Inkling2Model(TextModel):
         if len(types) != self.block_count or set(types) - {"hybrid", "hybrid_sliding"}:
             raise ValueError("Inkling2: invalid layer_types")
         self.is_swa = [t == "hybrid_sliding" for t in types]
+
+    _TRELLIS_EXPERTS = re.compile(r"model\.layers\.(\d+)\.mlp\.experts\.trellis")
+    _TRELLIS_EMBD = "model.embed_tokens.trellis"
+    _TRELLIS_HEAD = "model.unembed.trellis"
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        if self._trellis_dir is None:
+            return super().index_tensors(remote_hf_model_id)
+        hp = {**self.hparams, **self.hparams.get("text_config", {})}
+        self._trellis = trellis.InklingPacked(self._trellis_dir, hp)
+        tensors = self.index_local_tensors("extras")
+        coded, plain = self._trellis.dense()
+
+        def add(name: str, gen: Callable[[], Tensor]) -> str | None:
+            item = self.filter_tensors((name, gen))
+            self._source_tensor_names[name] = item[0] if item else None
+            if item is None:
+                return None
+            tensors[item[0]] = item[1]
+            return item[0]
+
+        for name, gen in plain.items():
+            add(name, gen)
+        # the coded weights pass through modify_tensors as empty stand-ins for their names
+        for name, spec in coded.items():
+            if (new_name := add(name, lambda: torch.empty(0))) is not None:
+                self._trellis_coded[new_name] = spec
+        for il in range(hp["num_hidden_layers"]):
+            tensors[f"model.layers.{il}.mlp.experts.trellis"] = lambda: torch.empty(0)
+        tensors[self._TRELLIS_EMBD] = lambda: torch.empty(0)
+        tensors[self._TRELLIS_HEAD] = lambda: torch.empty(0)
+        return tensors
+
+    def _write_trellis(self, arrays: dict[str, np.ndarray]) -> None:
+        for name, data in arrays.items():
+            data = np.ascontiguousarray(data)
+            logger.info(f"{name}, trellis {data.dtype}, shape = {{{', '.join(str(n) for n in reversed(data.shape))}}}")
+            self.gguf_writer.add_tensor(name, data)
+
+    def _modify_trellis(self, name: str, bid: int | None) -> bool:
+        assert self._trellis is not None
+        if name in self._trellis_coded:
+            w, rot, in_scale, out_scale = self._trellis_coded[name]
+            # a name the table maps without a suffix (k_sconv.weight_proj) is a bare parameter
+            bare = self.tensor_map.get_name(name)
+            new_name = bare + ".weight" if bare is not None else self.map_tensor_name(name)
+            base = new_name.removesuffix(".weight")
+            arrays = w.tensors(base)
+            if in_scale is not None or out_scale is not None:
+                # one tensor: the n input scales, then the m output scales
+                i_s = in_scale if in_scale is not None else np.ones(w.n, dtype=np.float32)
+                o_s = out_scale if out_scale is not None else np.ones(w.m, dtype=np.float32)
+                arrays[f"{base}.trellis_io_scale"] = np.concatenate([i_s, o_s]).astype(np.float32)
+            self._write_trellis(arrays)
+            self._trellis_rot[new_name] = rot
+            return True
+        if (m := self._TRELLIS_EXPERTS.fullmatch(name)) is not None:
+            il = int(m[1])
+            for key, (w, rot) in self._trellis.experts(il).items():
+                tensor = gguf.MODEL_TENSOR.FFN_GATE_UP_EXP if key == "ffn_gate_up_exps" else gguf.MODEL_TENSOR.FFN_DOWN_EXP
+                new_name = self.format_tensor_name(tensor, il)
+                self._write_trellis(w.tensors(new_name.removesuffix(".weight")))
+                self._trellis_rot[new_name] = rot
+            return True
+        if name == self._TRELLIS_EMBD:
+            self._write_trellis(self._trellis.embedding())
+            return True
+        if name == self._TRELLIS_HEAD:
+            arrays, rot = self._trellis.head()
+            arrays["output.trellis_lut"] = self._trellis.lut
+            self._write_trellis(arrays)
+            self._trellis_rot[self.format_tensor_name(gguf.MODEL_TENSOR.OUTPUT)] = rot
+            return True
+        return False
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if self._trellis is not None:
+            names = sorted(self._trellis_rot)
+            self.gguf_writer.add_array("trellis.weight_names", names)
+            self.gguf_writer.add_array("trellis.rot_in", [int(self._trellis_rot[n][0]) for n in names])
+            self.gguf_writer.add_array("trellis.rot_out", [int(self._trellis_rot[n][1]) for n in names])
 
     def dequant_model(self):
         for name in list(self.model_tensors):
@@ -294,6 +385,8 @@ class Inkling2Model(TextModel):
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if self._trellis is not None and self._modify_trellis(name, bid):
+            return
         # PEFT names the wrapped projections (self_attn.k_proj.linear.weight) and the attention
         # output gate (self_attn.o_proj.gate_proj.weight); neither is in the tensor map.
         name = name.replace(".linear.", ".")

@@ -1109,6 +1109,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "TRELLIS_MM",
+    "TRELLIS_GET_ROWS",
 
     "UNARY",
 
@@ -1130,7 +1132,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1226,6 +1228,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "trellis_mm(codes, desc, gamma, signs, scale, lut, x, ids, rbs)",
+    "trellis_get_rows(codes, rows, desc, scale, signs, lut, ids)",
 
     "unary(x)",
 
@@ -1247,7 +1251,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6908,6 +6912,132 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_trellis_mm
+
+static bool ggml_trellis_rot_ok(int64_t block, int64_t dim) {
+    if (block < 1 || dim % block != 0) {
+        return false;
+    }
+    int64_t b = block;
+    if (b % 12 == 0) {
+        b /= 12;
+    } else if (b % 20 == 0) {
+        b /= 20;
+    }
+    return (b & (b - 1)) == 0;
+}
+
+struct ggml_tensor * ggml_trellis_mm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * codes,
+        struct ggml_tensor  * desc,
+        struct ggml_tensor  * gamma,
+        struct ggml_tensor  * signs,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * lut,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * rbs,
+        struct ggml_tensor  * io,
+        int                   m,
+        int                   n_part,
+        int                   rot_in,
+        int                   rot_out,
+        int                   kinds) {
+    const int64_t n     = x->ne[0];
+    const int64_t n_mat = desc->ne[1];
+
+    GGML_ASSERT(codes->type == GGML_TYPE_I16 && ggml_is_contiguous(codes));
+    GGML_ASSERT(desc->type  == GGML_TYPE_I32 && ggml_is_contiguous(desc) && desc->ne[0] == GGML_TRELLIS_DESC);
+    GGML_ASSERT(gamma->type == GGML_TYPE_F16 && ggml_is_contiguous(gamma));
+    GGML_ASSERT(signs->type == GGML_TYPE_I8  && ggml_is_contiguous(signs));
+    GGML_ASSERT(scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale));
+    GGML_ASSERT(lut->type   == GGML_TYPE_F16 && ggml_is_contiguous(lut));
+    GGML_ASSERT(x->type     == GGML_TYPE_F32 && x->ne[3] == 1);
+    GGML_ASSERT(m > 0 && m % 16 == 0 && n % 16 == 0 && n_part > 0 && n_mat % n_part == 0);
+    GGML_ASSERT(gamma->ne[0] == m/16 + n/16 && gamma->ne[1] == n_mat);
+    GGML_ASSERT(signs->ne[0] == n/8 + m/8 && signs->ne[1] == n_mat);
+    GGML_ASSERT(scale->ne[0] == n_mat);
+    GGML_ASSERT(ggml_trellis_rot_ok(rot_in, n) && ggml_trellis_rot_ok(rot_out, m));
+
+    int64_t n_used = x->ne[1];
+    if (ids) {
+        GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+        GGML_ASSERT(ids->ne[1] == x->ne[2]);
+        GGML_ASSERT(x->ne[1] == 1 || x->ne[1] == ids->ne[0]);
+        n_used = ids->ne[0];
+    } else {
+        GGML_ASSERT(n_mat == n_part);
+    }
+    if (rbs) {
+        GGML_ASSERT(rbs->type == GGML_TYPE_F32 && ggml_is_contiguous(rbs) && n_mat == 1);
+        GGML_ASSERT(rbs->ne[1] == m && n % rbs->ne[0] == 0 && (n / rbs->ne[0]) % 16 == 0);
+    }
+
+    if (io) {
+        GGML_ASSERT(io->type == GGML_TYPE_F32 && ggml_is_contiguous(io));
+        GGML_ASSERT(io->ne[0] == n + (int64_t) m*n_part && io->ne[1] == n_mat/n_part);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (int64_t) m*n_part, n_used, x->ne[2]);
+
+    int32_t params[] = { m, n_part, rot_in, rot_out, kinds };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_TRELLIS_MM;
+    result->src[0] = codes;
+    result->src[1] = desc;
+    result->src[2] = gamma;
+    result->src[3] = signs;
+    result->src[4] = scale;
+    result->src[5] = lut;
+    result->src[6] = x;
+    result->src[7] = ids;
+    result->src[8] = rbs;
+    result->src[9] = io;
+
+    return result;
+}
+
+// ggml_trellis_get_rows
+
+struct ggml_tensor * ggml_trellis_get_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * codes,
+        struct ggml_tensor  * rows,
+        struct ggml_tensor  * desc,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * signs,
+        struct ggml_tensor  * lut,
+        struct ggml_tensor  * ids,
+        int                   n,
+        int                   chunk) {
+    GGML_ASSERT(codes->type == GGML_TYPE_I16 && ggml_is_contiguous(codes));
+    GGML_ASSERT(rows->type  == GGML_TYPE_I32 && ggml_is_contiguous(rows) && rows->ne[0] == 2);
+    GGML_ASSERT(desc->type  == GGML_TYPE_I32 && ggml_is_contiguous(desc) && desc->ne[0] == GGML_TRELLIS_DESC);
+    GGML_ASSERT(scale->type == GGML_TYPE_F16 && ggml_is_contiguous(scale) && scale->ne[0] == rows->ne[1]);
+    GGML_ASSERT(signs->type == GGML_TYPE_I8  && ggml_is_contiguous(signs) && signs->ne[0] == n/8);
+    GGML_ASSERT(lut->type   == GGML_TYPE_F16 && ggml_is_contiguous(lut));
+    GGML_ASSERT(ids->type   == GGML_TYPE_I32 && ggml_is_vector(ids));
+    GGML_ASSERT(chunk > 0 && (chunk & (chunk - 1)) == 0 && n % chunk == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, ids->ne[0]);
+
+    int32_t params[] = { n, chunk };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_TRELLIS_GET_ROWS;
+    result->src[0] = codes;
+    result->src[1] = rows;
+    result->src[2] = desc;
+    result->src[3] = scale;
+    result->src[4] = signs;
+    result->src[5] = lut;
+    result->src[6] = ids;
 
     return result;
 }

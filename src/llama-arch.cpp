@@ -545,6 +545,9 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_PRISM_HADAMARD_SIGN_VALUES,          "prism.hadamard.sign_values"          },
     { LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES,         "prism.hadamard.weight_names"         },
     { LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES, "prism.hadamard.inverse_weight_names" },
+    { LLM_KV_TRELLIS_WEIGHT_NAMES,                "trellis.weight_names"                },
+    { LLM_KV_TRELLIS_ROT_IN,                      "trellis.rot_in"                      },
+    { LLM_KV_TRELLIS_ROT_OUT,                     "trellis.rot_out"                     },
     { LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,        "prism.hadamard.gdn_v_grouped"        },
 
     // deprecated
