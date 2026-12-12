@@ -417,6 +417,7 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_arr<std::array<int32_t, 512>>(enum llm_kv kid, std::array<int32_t, 512> & result, bool required);
     template bool llama_model_loader::get_arr<std::array<float, 3>>(enum llm_kv kid, std::array<float, 3> & result, bool required);
     template bool llama_model_loader::get_arr<std::vector<int32_t>>(enum llm_kv kid, std::vector<int32_t> & result, bool required);
+    template bool llama_model_loader::get_arr<int32_t>(const std::string & key, std::vector<int32_t> & result, bool required);
     template bool llama_model_loader::get_arr<std::array<uint32_t, LLAMA_MAX_LAYERS>>(enum llm_kv kid, std::array<uint32_t, LLAMA_MAX_LAYERS> & result, bool required);
     template bool llama_model_loader::get_arr<std::vector<uint32_t>>(enum llm_kv kid, std::vector<uint32_t> & result, bool required);
     template bool llama_model_loader::get_arr<std::vector<uint64_t>>(enum llm_kv kid, std::vector<uint64_t> & result, bool required);
@@ -1149,6 +1150,14 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_embd_inp, w->ne[1], 1, 1);
                 op_tensor = ggml_im2col(ctx, w, b, 1, 0, 0, 0, 1, 0, false, GGML_TYPE_F16);
             } break;
+        case GGML_OP_TRELLIS_MM:
+        case GGML_OP_TRELLIS_GET_ROWS:
+            {
+                // the backend checks the op and its source types only
+                op_tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+                op_tensor->op     = op;
+                op_tensor->src[0] = w;
+            } break;
         case GGML_OP_SCALE:
             {
                 op_tensor = ggml_scale(ctx, w, 1.0f);
@@ -1325,6 +1334,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             op = GGML_OP_MUL_MAT_ID;
         } else {
             op = info.op;
+        }
+        // trellis components are sources of the trellis ops, not of the weight's own op
+        if (tn.suffix != nullptr && strncmp(tn.suffix, "trellis_", 8) == 0) {
+            op = tn.tensor == LLM_TENSOR_TOKEN_EMBD ? GGML_OP_TRELLIS_GET_ROWS : GGML_OP_TRELLIS_MM;
         }
 
         // sanity checks

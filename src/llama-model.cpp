@@ -1629,6 +1629,27 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     load_hparams_hadamard(ml);
 
+    {
+        std::vector<std::string> names;
+        std::vector<uint32_t> rot_in;
+        std::vector<uint32_t> rot_out;
+        if (ml.get_arr(LLM_KV_TRELLIS_WEIGHT_NAMES, names, false)) {
+            ml.get_arr(LLM_KV_TRELLIS_ROT_IN,  rot_in);
+            ml.get_arr(LLM_KV_TRELLIS_ROT_OUT, rot_out);
+            if (rot_in.size() != names.size() || rot_out.size() != names.size()) {
+                throw std::runtime_error("trellis: weight_names, rot_in and rot_out must have the same length");
+            }
+            if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+                throw std::runtime_error("LLAMA_SPLIT_MODE_TENSOR is not supported for trellis-coded weights, use -sm layer");
+            }
+            for (size_t i = 0; i < names.size(); ++i) {
+                if (!trellis.rot.emplace(names[i], std::make_pair(rot_in[i], rot_out[i])).second) {
+                    throw std::runtime_error(format("duplicate trellis weight: %s", names[i].c_str()));
+                }
+            }
+        }
+    }
+
     // get general kv
     ml.get_key(LLM_KV_GENERAL_NAME, name, false);
 
@@ -2223,6 +2244,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    load_tensors_trellis();
+
     return true;
 }
 
@@ -2566,11 +2589,257 @@ void llama_model_base::load_tensors_hadamard() {
             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
 }
 
+// same rule as ggml_trellis_mm: a rotation block is 2^k, 12*2^k or 20*2^k and divides the dimension
+static bool llama_trellis_rot_ok(int64_t block, int64_t dim) {
+    if (block < 1 || dim % block != 0) {
+        return false;
+    }
+    int64_t b = block;
+    if (b % 12 == 0) {
+        b /= 12;
+    } else if (b % 20 == 0) {
+        b /= 20;
+    }
+    return (b & (b - 1)) == 0;
+}
+
+static std::vector<int32_t> llama_trellis_get_i32(const ggml_tensor * t) {
+    std::vector<int32_t> v(ggml_nelements(t));
+    ggml_backend_tensor_get(t, v.data(), 0, v.size()*sizeof(int32_t));
+    return v;
+}
+
+// check the indices that the decoders take from a desc entry (code words, lut entries); returns its kind
+static int32_t llama_trellis_check_desc(const char * name, const int32_t * d, int64_t n_tiles, int64_t nvfp4_words,
+        int64_t n_words, int64_t n_lut) {
+    const int32_t kind = d[0];
+    const int64_t bits = d[1];
+    int64_t words = nvfp4_words;
+    int64_t n_tab = 0;
+    if (kind == GGML_TRELLIS_KIND_HASH || kind == GGML_TRELLIS_KIND_VHASH) {
+        if (bits < 1 || bits > 16 || (d[6] != 0 && d[6] != 1)) {
+            throw std::runtime_error(format("trellis weight %s: bad code parameters", name));
+        }
+        words = n_tiles*(kind == GGML_TRELLIS_KIND_HASH ? 16 : 4)*bits;
+        n_tab = kind == GGML_TRELLIS_KIND_HASH ? 127 : 256;
+    } else if (kind != GGML_TRELLIS_KIND_NVFP4) {
+        throw std::runtime_error(format("trellis weight %s: unsupported code kind %d (reconvert the model from a current release)", name, kind));
+    }
+    // the CUDA decoders load 32-bit words of a trellis stream and stage whole 16-byte chunks of it
+    const bool aligned = kind == GGML_TRELLIS_KIND_NVFP4 || d[2] % 2 == 0;
+    const int64_t end  = kind == GGML_TRELLIS_KIND_NVFP4 ? d[2] + words : GGML_PAD(d[2] + words, 8);
+    if (d[2] < 0 || !aligned || end > n_words || (n_tab > 0 && (d[3] < 0 || d[3] + n_tab > n_lut))) {
+        throw std::runtime_error(format("trellis weight %s: code or lut offsets out of range", name));
+    }
+    return kind;
+}
+
+// the trellis tensors come from the file: check every index that the decoders read before the first graph runs
+void llama_model_base::load_tensors_trellis() {
+    const int64_t n_lut = trellis.lut ? ggml_nelements(trellis.lut) : 0;
+    auto check_weight = [&](llama_trellis_weight & w) {
+        const int64_t m       = w.m;
+        const int64_t n       = (w.gamma->ne[0] - m/16)*16;
+        const int64_t n_tiles = (m/16)*(n/16);
+        const std::vector<int32_t> desc = llama_trellis_get_i32(w.desc);
+        w.kinds = 0;
+        for (size_t i = 0; i < desc.size(); i += GGML_TRELLIS_DESC) {
+            w.kinds |= 1 << llama_trellis_check_desc(ggml_get_name(w.desc), desc.data() + i, n_tiles, 9*m*n/32,
+                    ggml_nelements(w.codes), n_lut);
+        }
+    };
+    for (auto & [_, w] : trellis.weights) {
+        check_weight(w);
+    }
+    int64_t n_head = 0;
+    for (auto & w : trellis.head) {
+        check_weight(w);
+        n_head += w.m*w.n_part;
+    }
+
+    if (!trellis.head.empty()) {
+        if (trellis.head_rs->type != GGML_TYPE_F32 || trellis.head_rs->ne[0] != n_head || trellis.head_idx->type != GGML_TYPE_I32) {
+            throw std::runtime_error("trellis: output row scales or index do not match the row groups");
+        }
+        if (trellis.head_dense) {
+            n_head += trellis.head_dense->ne[1];
+        }
+        // the index may name the zero row that follows the last row
+        for (const int32_t v : llama_trellis_get_i32(trellis.head_idx)) {
+            if (v < 0 || v > n_head) {
+                throw std::runtime_error("trellis: output index out of range");
+            }
+        }
+    }
+
+    if (trellis.embd_codes) {
+        const int64_t n       = trellis.embd_signs->ne[0]*8;
+        const int64_t chunk   = trellis.embd_chunk;
+        const int64_t n_words = ggml_nelements(trellis.embd_codes);
+        const std::vector<int32_t> desc = llama_trellis_get_i32(trellis.embd_desc);
+        const std::vector<int32_t> rows = llama_trellis_get_i32(trellis.embd_rows);
+        const int64_t n_desc = (int64_t) desc.size()/GGML_TRELLIS_DESC;
+        for (int64_t i = 0; i < n_desc; ++i) {
+            const int32_t * d = desc.data() + i*GGML_TRELLIS_DESC;
+            // the row streams are checked below, so no tiles here
+            if (llama_trellis_check_desc(ggml_get_name(trellis.embd_desc), d, 0, 0, n_words, ggml_nelements(trellis.embd_lut)) != GGML_TRELLIS_KIND_HASH ||
+                    (chunk*d[1]) % 16 != 0) {
+                throw std::runtime_error("trellis: token embedding has an unsupported code");
+            }
+        }
+        for (size_t v = 0; v < rows.size(); v += 2) {
+            const int64_t w0 = rows[v];
+            const int64_t di = rows[v + 1];
+            if (di < 0 || di >= n_desc || w0 < 0 || w0 + n*desc[di*GGML_TRELLIS_DESC + 1]/16 > n_words) {
+                throw std::runtime_error("trellis: token embedding row out of range");
+            }
+        }
+    }
+}
+
+// a weight in trellis.weight_names (or a token_embd / output with trellis tensors) loads its trellis components; the codes tensor stands in for the weight
+ggml_tensor * llama_model_base::create_tensor_trellis(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne,
+        int flags, const buft_list_t * buft_list_layer) {
+    if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_SKIP)) {
+        return nullptr;
+    }
+    const std::string name = tn.str();
+    const auto rot = trellis.rot.find(name);
+    const bool is_embd = tn.tensor == LLM_TENSOR_TOKEN_EMBD && !(flags & llama_model_loader::TENSOR_DUPLICATED);
+    if (rot == trellis.rot.end() && !is_embd) {
+        return nullptr;
+    }
+
+    auto meta_ne = [&](const std::string & tname) -> const int64_t * {
+        if (const ggml_tensor * meta = ml.get_tensor_meta(tname.c_str())) {
+            return meta->ne;
+        }
+        const int64_t tid = gguf_find_tensor(ml.metadata, tname.c_str());
+        return tid == -1 ? nullptr : gguf_get_tensor_ne(ml.metadata, tid);
+    };
+    auto load = [&](llm_tensor tensor, const std::string & suffix, int bid, bool required) -> ggml_tensor * {
+        const LLM_TN_IMPL tn_c(tn.arch, tensor, suffix.c_str(), bid, tn.xid);
+        const int64_t * cne = meta_ne(tn_c.str());
+        if (cne == nullptr) {
+            if (required) {
+                throw std::runtime_error(format("trellis: missing tensor '%s'", tn_c.str().c_str()));
+            }
+            return nullptr;
+        }
+        // a coded embedding is small and slow to decode on the CPU, so keep it with the output layer (on the GPU when the output is offloaded)
+        const buft_list_t * buft_list_input = is_embd ? pimpl->dev_output.buft_list : pimpl->dev_input.buft_list;
+        return ml.create_tensor(hparams, &pimpl->cpu_buft_list, buft_list_input, pimpl->dev_output.buft_list,
+                buft_list_layer, tn_c, {cne[0], cne[1], cne[2], cne[3]}, 0);
+    };
+
+    if (is_embd) {
+        if (meta_ne(LLM_TN_IMPL(tn.arch, tn.tensor, "trellis_codes", -1, -1).str()) == nullptr) {
+            return nullptr;
+        }
+        trellis.embd_codes = load(tn.tensor, "trellis_codes", -1, true);
+        trellis.embd_rows  = load(tn.tensor, "trellis_rows",  -1, true);
+        trellis.embd_desc  = load(tn.tensor, "trellis_desc",  -1, true);
+        trellis.embd_scale = load(tn.tensor, "trellis_scale", -1, true);
+        trellis.embd_signs = load(tn.tensor, "trellis_signs", -1, true);
+        trellis.embd_lut   = load(tn.tensor, "trellis_lut",   -1, true);
+        if (trellis.embd_rows->ne[1] != ne.begin()[1] || trellis.embd_signs->ne[0]*8 != ne.begin()[0] ||
+                ne.begin()[0] % trellis.embd_chunk != 0 || trellis.embd_scale->ne[0] != trellis.embd_rows->ne[1]) {
+            throw std::runtime_error(format("trellis: %s components do not match its shape", name.c_str()));
+        }
+        if (trellis.embd_codes->type != GGML_TYPE_I16 || trellis.embd_rows->type != GGML_TYPE_I32 || trellis.embd_rows->ne[0] != 2 ||
+                trellis.embd_desc->type != GGML_TYPE_I32 || trellis.embd_desc->ne[0] != GGML_TRELLIS_DESC ||
+                trellis.embd_scale->type != GGML_TYPE_F16 || trellis.embd_signs->type != GGML_TYPE_I8 || trellis.embd_lut->type != GGML_TYPE_F16) {
+            throw std::runtime_error(format("trellis: %s components have the wrong types", name.c_str()));
+        }
+        trellis.embd_w = trellis.embd_codes;
+        return trellis.embd_codes;
+    }
+
+    if (trellis.lut == nullptr) {
+        trellis.lut = load(LLM_TENSOR_OUTPUT, "trellis_lut", -1, true);
+        if (trellis.lut->type != GGML_TYPE_F16) {
+            throw std::runtime_error("trellis: the lut must be F16");
+        }
+    }
+
+    const int64_t n       = ne.begin()[0];
+    const int64_t m_all   = ne.size() > 1 ? ne.begin()[1] : 1;
+    const int64_t n_exp   = ne.size() > 2 ? ne.begin()[2] : 1;
+    auto load_weight = [&](const std::string & sfx, int64_t m_rows) {
+        llama_trellis_weight w;
+        w.codes     = load(tn.tensor, "trellis_codes" + sfx,     tn.bid, true);
+        w.desc      = load(tn.tensor, "trellis_desc" + sfx,      tn.bid, true);
+        w.gamma     = load(tn.tensor, "trellis_gamma" + sfx,     tn.bid, true);
+        w.signs     = load(tn.tensor, "trellis_signs" + sfx,     tn.bid, true);
+        w.scale     = load(tn.tensor, "trellis_scale" + sfx,     tn.bid, true);
+        w.rbs       = load(tn.tensor, "trellis_rbs" + sfx,       tn.bid, false);
+        w.io_scale  = load(tn.tensor, "trellis_io_scale" + sfx,  tn.bid, false);
+        w.rot_in    = rot->second.first;
+        w.rot_out   = rot->second.second;
+        if (w.codes->type != GGML_TYPE_I16 || w.desc->type != GGML_TYPE_I32 || w.desc->ne[0] != GGML_TRELLIS_DESC ||
+                w.gamma->type != GGML_TYPE_F16 || w.signs->type != GGML_TYPE_I8 || w.scale->type != GGML_TYPE_F32 ||
+                (w.rbs && w.rbs->type != GGML_TYPE_F32) || (w.io_scale && w.io_scale->type != GGML_TYPE_F32)) {
+            throw std::runtime_error(format("trellis: %s components have the wrong types", name.c_str()));
+        }
+        const int64_t n_mat = w.desc->ne[1];
+        if (n_mat % n_exp != 0) {
+            throw std::runtime_error(format("trellis: %s has %lld matrices for %lld experts", name.c_str(), (long long) n_mat, (long long) n_exp));
+        }
+        w.n_part = n_mat / n_exp;
+        w.m      = m_rows / w.n_part;
+        if (w.m <= 0 || w.m*w.n_part != m_rows || w.m % 16 != 0 || n % 16 != 0 || w.gamma->ne[0] != w.m/16 + n/16 ||
+                w.gamma->ne[1] != n_mat || w.signs->ne[0] != (n + w.m)/8 || w.signs->ne[1] != n_mat || w.scale->ne[0] != n_mat) {
+            throw std::runtime_error(format("trellis: %s components do not match its shape", name.c_str()));
+        }
+        if (!llama_trellis_rot_ok(w.rot_in, n) || !llama_trellis_rot_ok(w.rot_out, w.m)) {
+            throw std::runtime_error(format("trellis: %s has an unsupported rotation block", name.c_str()));
+        }
+        if (w.rbs && (n_mat != 1 || w.rbs->ne[1] != w.m || w.rbs->ne[0] < 1 || n % w.rbs->ne[0] != 0 || (n/w.rbs->ne[0]) % 16 != 0)) {
+            throw std::runtime_error(format("trellis: %s row-group scales do not match its shape", name.c_str()));
+        }
+        if (w.io_scale && (w.io_scale->ne[0] != n + m_rows || w.io_scale->ne[1] != n_exp)) {
+            throw std::runtime_error(format("trellis: %s io scales do not match its shape", name.c_str()));
+        }
+        return w;
+    };
+
+    if (tn.tensor == LLM_TENSOR_OUTPUT) {
+        // the head: row groups trellis_*_0, trellis_*_1, ... then the gather into vocabulary order
+        trellis.head_rs    = load(tn.tensor, "trellis_rs",    -1, true);
+        trellis.head_idx   = load(tn.tensor, "trellis_idx",   -1, true);
+        trellis.head_dense = load(tn.tensor, "trellis_dense", -1, false);
+        for (int g = 0; ; ++g) {
+            const std::string sfx = "_" + std::to_string(g);
+            const int64_t * dne = meta_ne(LLM_TN_IMPL(tn.arch, tn.tensor, ("trellis_desc" + sfx).c_str(), -1, -1).str());
+            if (dne == nullptr) {
+                break;
+            }
+            const int64_t * gne = meta_ne(LLM_TN_IMPL(tn.arch, tn.tensor, ("trellis_gamma" + sfx).c_str(), -1, -1).str());
+            if (gne == nullptr) {
+                throw std::runtime_error("trellis: output group without gamma");
+            }
+            trellis.head.push_back(load_weight(sfx, (gne[0] - n/16)*16));
+        }
+        if (trellis.head.empty() || trellis.head_idx->ne[0] != m_all) {
+            throw std::runtime_error("trellis: output has no row groups or its index does not match the vocabulary");
+        }
+        trellis.head_w = trellis.head[0].codes;
+        return trellis.head[0].codes;
+    }
+
+    llama_trellis_weight w = load_weight("", m_all);
+    trellis.weights.emplace(w.codes, w);
+    return w.codes;
+}
+
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+    }
+    if (ggml_tensor * t = create_tensor_trellis(ml, tn, ne, flags, buft_list_layer)) {
+        return t;
     }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
@@ -3834,6 +4103,17 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
 ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     GGML_ASSERT(ml != nullptr);
     return create_tensor(*ml, tn, ne, flags);
+}
+
+ggml_tensor * llama_model_base::create_tensor_for_layer(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int il) {
+    GGML_ASSERT(ml != nullptr);
+    if (il < 0) {
+        return create_tensor(*ml, tn, ne, TENSOR_DUPLICATED);
+    }
+    const buft_list_t * buft_list_layer = pimpl->dev_layer.at(il).buft_list;
+    return ml->create_tensor(
+        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, buft_list_layer, buft_list_layer,
+        tn, ne, TENSOR_DUPLICATED);
 }
 
 void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_, int64_t n_ff_, int64_t n_expert_, int flags) {
