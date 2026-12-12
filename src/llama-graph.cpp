@@ -18,11 +18,13 @@
 #include "llama-memory-recurrent.h"
 
 #include <cassert>
+#include <cinttypes>
 #include <cmath>
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <numeric>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
@@ -1916,9 +1918,81 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+const llama_trellis & llm_graph_context::trellis_of(const ggml_tensor * w) const {
+    const llama_trellis & tr = model.trellis;
+    if (w == nullptr || cparams.ctx_other == nullptr || tr.find(w) || w == tr.head_w || w == tr.embd_w) {
+        return tr;
+    }
+    // weights shared from the target model (a draft's token embeddings and output head)
+    return llama_get_model(cparams.ctx_other)->trellis;
+}
+
+ggml_tensor * llm_graph_context::build_trellis_mm(
+        const llama_trellis       & tr,
+        const llama_trellis_weight & tw,
+          ggml_tensor * cur,
+          ggml_tensor * ids) const {
+    // without ids every row of x is a slot of the one matrix and the result has the shape of a mul_mat result, so that no reshape sits between the matmul and the ops the backends fuse after it
+    ggml_tensor * x = cur;
+    if (ids == nullptr) {
+        x = ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x);
+        if (x->ne[3] != 1) {
+            x = ggml_reshape_3d(ctx0, x, x->ne[0], x->ne[1], x->ne[2]*x->ne[3]);
+        }
+    }
+    ggml_tensor * res = ggml_trellis_mm(ctx0, tw.codes, tw.desc, tw.gamma, tw.signs, tw.scale, tr.lut,
+            x, ids, tw.rbs, tw.io_scale, tw.m, tw.n_part, tw.rot_in, tw.rot_out, tw.kinds);
+    if (ids == nullptr && cur->ne[3] != 1) {
+        res = ggml_reshape_4d(ctx0, res, res->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+    }
+    return res;
+}
+
+ggml_tensor * llm_graph_context::build_trellis_head(
+        const llama_trellis & tr,
+          ggml_tensor * cur) const {
+    ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+    x = ggml_reshape_2d(ctx0, x, x->ne[0], ggml_nelements(x)/x->ne[0]);
+    const int64_t n_tokens = x->ne[1];
+
+    ggml_tensor * z = nullptr;
+    for (const auto & g : tr.head) {
+        ggml_tensor * zg = build_trellis_mm(tr, g, x, nullptr);
+        z = z ? ggml_concat(ctx0, z, zg, 0) : zg;
+    }
+    z = ggml_mul(ctx0, z, tr.head_rs);
+    if (tr.head_dense) {
+        z = ggml_concat(ctx0, z, ggml_mul_mat(ctx0, tr.head_dense, x), 0);
+    }
+    // the last row is zero: the index sends the rows outside the vocabulary there
+    z = ggml_pad(ctx0, z, 1, 0, 0, 0);
+    // gather single values: every token's column reads the same index (a zero-stride view), no transposes
+    ggml_tensor * idx = ggml_view_2d(ctx0, tr.head_idx, tr.head_idx->ne[0], n_tokens, 0, 0);
+    z = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, z, 1, z->ne[0], n_tokens), idx);
+    return ggml_reshape_2d(ctx0, z, z->ne[1], n_tokens);
+}
+
+ggml_tensor * llm_graph_context::build_tok_rows(
+          ggml_tensor * tok_embd,
+          ggml_tensor * ids) const {
+    const llama_trellis & tr = trellis_of(tok_embd);
+    if (tok_embd != nullptr && tok_embd == tr.embd_w) {
+        return ggml_trellis_get_rows(ctx0, tr.embd_codes, tr.embd_rows, tr.embd_desc, tr.embd_scale, tr.embd_signs,
+                tr.embd_lut, ids, tr.embd_signs->ne[0]*8, tr.embd_chunk);
+    }
+    return ggml_get_rows(ctx0, tok_embd, ids);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
+    const llama_trellis & tr = trellis_of(w);
+    if (const llama_trellis_weight * tw = tr.find(w)) {
+        return build_trellis_mm(tr, *tw, cur, nullptr);
+    }
+    if (w != nullptr && w == tr.head_w) {
+        return build_trellis_head(tr, cur);
+    }
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
@@ -2003,6 +2077,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * slots,
                  bool   cached,
                   int   il) const {
+    if (const llama_trellis_weight * tw = model.trellis.find(w)) {
+        GGML_ASSERT(slots == nullptr && "the MoE expert cache does not hold trellis-coded experts");
+        return build_trellis_mm(model.trellis, *tw, cur, ids);
+    }
     ggml_tensor * w_s = get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
@@ -2915,13 +2993,13 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
     {
-        embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+        embd0 = build_tok_rows(tok_embd, inp->tokens);
         ggml_build_forward_order(gf, embd0);
 
         embd1 = inp->embd;
 
         if (has_mixed) {
-            embd2 = ggml_get_rows(ctx0, tok_embd, inp->mixed_tokens);
+            embd2 = build_tok_rows(tok_embd, inp->mixed_tokens);
             ggml_build_forward_order(gf, embd2);
         }
     }

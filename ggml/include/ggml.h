@@ -417,6 +417,8 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_TRELLIS_MM,
+        GGML_OP_TRELLIS_GET_ROWS,
 
         GGML_OP_UNARY,
 
@@ -2549,6 +2551,86 @@ extern "C" {
             struct ggml_tensor  * k,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
+
+    // Trellis-coded matmul: weights stay in their packed tile streams and are decoded inside the op.
+    //
+    // Each coded matrix W is m x n, stored as (m/16) x (n/16) tiles of 16x16 weights in row-major tile order:
+    //
+    //   W = diag(out) * scale * diag(sv) * H_out * T * H_in * diag(su) * diag(in)   (in, out: the optional io scales)
+    //
+    //   T[r, c] = lut(state) * gamma[wave(r/16, c/16)]
+    //   wave(a, b) = a + b <= n/16 - 1 ? m/16 + n/16 - 1 - (a + b) : m/16 + n/16 - 2 - (a + b)
+    //
+    // A tile is one tail-biting bitshift trellis: 256/V states of 16 bits, state t is the 16-bit window starting at bit t*bits of the tile's stream (16-bit words, MSB first, wrapping at the end of the stream). States run row-major over the tile and each one gives V consecutive weights of its row:
+    //
+    //   kind 0 (V = 1): lut[(((s*a0) & 0xFFFF) >> 10) + (((s*a1) & 0xFFFF) >> 10)], a 127-entry table
+    //   kind 2: NVFP4, no trellis, no rotations: 4-bit E2M1 codes (low nibble first) times an E4M3 scale per 16
+    //   kind 3 (V = 4): lut[(h >> 8*v) & 255], a 256-entry table, with h the high halves of two 32-bit products:
+    //                   h = ((s*a0) >> 16) | ((s*a1) & 0xFFFF0000) (Majorana 1: a0 = 0x9E3779B1, a1 = 0x85EBCA6B)
+    //   (kind 1 is not used)
+    //
+    // desc[6] = 1 replaces the wave scales by one scale per tile column, gamma[c/16]. The optional rbs scales T further per row and group of n/G columns: T[r, c] *= rbs[c/(n/G), r] (dense matrices only).
+    //
+    // H_in and H_out are orthonormal block-diagonal Walsh-Hadamard transforms of block rot_in over n and rot_out over m (a block is 2^k, 12*2^k or 20*2^k; 1 means no rotation), su and sv are +-1 signs.
+    //
+    // codes: I16 [n_words]                    the tile streams of every matrix
+    // desc:  I32 [GGML_TRELLIS_DESC, n_mat]   per matrix: kind, bits per state, first word, first lut entry, a0, a1
+    // gamma: F16 [m/16 + n/16, n_mat]         per-wave tile scales
+    // signs: I8  [n/8 + m/8, n_mat]           su then sv bits, MSB first, a set bit is +1
+    // scale: F32 [n_mat]
+    // lut:   F16 [n_lut]                      the codebooks
+    // x:     F32 [n, n_x, n_tokens]           n_x is 1 (shared input) or n_used
+    // ids:   I32 [n_used, n_tokens] or NULL   NULL: one dense matrix group, n_used = n_x
+    // rbs:   F32 [G, m] or NULL
+    // io:    F32 [n + m*n_part, n_exp] or NULL  input scales (n), then output scales (m per part), per expert
+    // res:   F32 [m*n_part, n_used, n_tokens] part p of slot (s, t) is W[ids[s, t]*n_part + p] x[:, s % n_x, t]
+    #define GGML_TRELLIS_DESC 8
+
+    enum ggml_trellis_kind {
+        GGML_TRELLIS_KIND_HASH  = 0,
+        GGML_TRELLIS_KIND_NVFP4 = 2,
+        GGML_TRELLIS_KIND_VHASH = 3,
+    };
+
+    GGML_API struct ggml_tensor * ggml_trellis_mm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * codes,
+            struct ggml_tensor  * desc,
+            struct ggml_tensor  * gamma,
+            struct ggml_tensor  * signs,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * lut,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * rbs,
+            struct ggml_tensor  * io,
+            int                   m,
+            int                   n_part,
+            int                   rot_in,
+            int                   rot_out,
+            int                   kinds);   // bit k set: matrices of kind k may be present, 0: not known
+
+    // Row gather from a trellis-coded table (Majorana 1 embeddings). Row v is n/chunk tail-biting streams of chunk states (V = 1, kind 0 decoding through desc[rows[1, v]]), each value times scale[v]; the chunks then go through an orthonormal DCT-III across chunks and an orthonormal Walsh-Hadamard transform within each chunk, and the result is multiplied by the signs.
+    //
+    // codes: I16 [n_words]
+    // rows:  I32 [2, n_rows]                  first word and desc index of each row
+    // desc:  I32 [GGML_TRELLIS_DESC, n_desc]
+    // scale: F16 [n_rows]
+    // signs: I8  [n/8]
+    // lut:   F16 [n_lut]
+    // ids:   I32 [n_tokens]
+    // res:   F32 [n, n_tokens]
+    GGML_API struct ggml_tensor * ggml_trellis_get_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * codes,
+            struct ggml_tensor  * rows,
+            struct ggml_tensor  * desc,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * signs,
+            struct ggml_tensor  * lut,
+            struct ggml_tensor  * ids,
+            int                   n,
+            int                   chunk);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)

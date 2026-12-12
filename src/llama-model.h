@@ -805,6 +805,55 @@ struct llama_hadamard {
     llama_hadamard_rotations inv; // latent lookup table -> inverse transform
 };
 
+// a weight stored as trellis code streams, applied with ggml_trellis_mm (see ggml.h); the codes tensor stands in for the weight in the layer struct
+struct llama_trellis_weight {
+    ggml_tensor * codes     = nullptr;
+    ggml_tensor * desc      = nullptr;
+    ggml_tensor * gamma     = nullptr;
+    ggml_tensor * signs     = nullptr;
+    ggml_tensor * scale     = nullptr;
+    ggml_tensor * rbs       = nullptr; // optional row-group scales
+    ggml_tensor * io_scale  = nullptr; // optional F32 [n + m*n_part, n_exp], multiplies the input, then the output
+
+    int32_t m       = 0;
+    int32_t n_part  = 1;
+    int32_t rot_in  = 1;
+    int32_t rot_out = 1;
+    int32_t kinds   = 0;  // bit k: a matrix of code kind k is present (read from desc after loading)
+};
+
+struct llama_trellis {
+    // weight name -> (rot_in, rot_out), from the GGUF metadata
+    std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> rot;
+
+    ggml_tensor * lut = nullptr;
+
+    std::unordered_map<const ggml_tensor *, llama_trellis_weight> weights;
+
+    // token embedding table (ggml_trellis_get_rows)
+    const ggml_tensor * embd_w = nullptr;
+    ggml_tensor * embd_codes = nullptr;
+    ggml_tensor * embd_rows  = nullptr;
+    ggml_tensor * embd_desc  = nullptr;
+    ggml_tensor * embd_scale = nullptr;
+    ggml_tensor * embd_signs = nullptr;
+    ggml_tensor * embd_lut   = nullptr;
+    int32_t       embd_chunk = 256;
+
+    // output head: row groups of one code each, row scales, then rows gathered into vocabulary order by head_idx
+    // (head_dense rows follow the groups, the last row is zero)
+    const ggml_tensor * head_w = nullptr;
+    std::vector<llama_trellis_weight> head;
+    ggml_tensor * head_rs    = nullptr;
+    ggml_tensor * head_idx   = nullptr;
+    ggml_tensor * head_dense = nullptr;
+
+    const llama_trellis_weight * find(const ggml_tensor * w) const {
+        const auto it = weights.find(w);
+        return it == weights.end() ? nullptr : &it->second;
+    }
+};
+
 struct llama_rope_params {
     int32_t n_rot      = 0; // 0 if the layer has no RoPE
     int32_t n_offs     = 0; // first rotated dim in a cached K head
@@ -835,6 +884,8 @@ struct llama_model {
     llama_prec_policy prec_policy;
 
     llama_hadamard hdmd;
+
+    llama_trellis trellis;
 
     llama_weight_scales w_scales;
 
@@ -1164,6 +1215,8 @@ struct llama_model_base : public llama_model {
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
+    ggml_tensor * create_tensor_for_layer(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int il);
+
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
                 int64_t n_ff_, int64_t n_expert_, int flags);
@@ -1185,6 +1238,11 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+    void load_tensors_trellis();
+
+    // helper: load the components of a trellis-coded weight, returns the stand-in tensor or nullptr
+    ggml_tensor * create_tensor_trellis(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne,
+            int flags, const std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>> * buft_list_layer);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

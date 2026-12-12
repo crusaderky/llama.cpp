@@ -196,6 +196,32 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+// nodes whose work an earlier fused kernel already did (e.g. a KV cache store), the evaluate loop skips them; cleared at the start of every evaluation
+    std::vector<const ggml_tensor *> fused_ahead;
+
+    // split sums of trellis matmuls that ran ahead as a group (ggml_cuda_op_trellis_mm_group), kept until each op's own node runs its output phase
+    struct trellis_pending_t {
+        const ggml_tensor * dst;
+        float             * z;
+        int                 n_split;
+        bool                done = false;  // its output phase ran in the group's launch: its node launches nothing
+    };
+    std::vector<trellis_pending_t> trellis_pending;
+    void * trellis_pending_buf  = nullptr;
+    size_t trellis_pending_size = 0;
+
+    // rotated input of a trellis matmul whose input phase ran in the output phase of the op before it (ggml_cuda_trellis_situ_next), kept until its own node runs
+    const ggml_tensor * trellis_in_dst  = nullptr;
+    void              * trellis_in_buf  = nullptr;
+    size_t              trellis_in_size = 0;
+
+    // a dense trellis matmul whose input x = sigmoid(sig)*mul is not made: its input phase computes it from sig and mul
+    // (the attention gate before the output projection, ggml_cuda_try_fold_gate_into_trellis)
+    const ggml_tensor * trellis_pro_dst = nullptr;
+    const float       * trellis_pro_sig = nullptr;
+    const float       * trellis_pro_mul = nullptr;
+
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 

@@ -25,6 +25,8 @@ struct llama_hadamard;
 
 class llama_moe_cache;
 struct llama_weight_scales;
+struct llama_trellis;
+struct llama_trellis_weight;
 
 struct llama_memory_context_i;
 
@@ -1235,6 +1237,26 @@ struct llm_graph_context {
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
               ggml_tensor * cur) const;
+
+    // the trellis tables of a weight: this model's, or the target model's for a weight that a draft shares from it
+    const llama_trellis & trellis_of(const ggml_tensor * w) const;
+
+    // matmul with a trellis-coded weight of tr (ids: the selected experts, or nullptr for a dense weight)
+    ggml_tensor * build_trellis_mm(
+            const llama_trellis       & tr,
+            const llama_trellis_weight & tw,
+              ggml_tensor * cur,
+              ggml_tensor * ids) const;
+
+    // the trellis-coded output head of tr: row groups, row scales and dense rows gathered into vocabulary order
+    ggml_tensor * build_trellis_head(
+            const llama_trellis & tr,
+              ggml_tensor * cur) const;
+
+    // token embedding rows, from a trellis-coded table if the model has one
+    ggml_tensor * build_tok_rows(
+              ggml_tensor * tok_embd,
+              ggml_tensor * ids) const;
 
     // do mat_mul_id, while optionally apply lora and the weight scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)

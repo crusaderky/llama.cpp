@@ -70,6 +70,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/trellis.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -2314,6 +2315,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_TOP_K_MASK:
             ggml_cuda_op_top_k_mask(ctx, dst);
             break;
+        case GGML_OP_TRELLIS_MM:
+            ggml_cuda_op_trellis_mm(ctx, dst);
+            break;
+        case GGML_OP_TRELLIS_GET_ROWS:
+            ggml_cuda_op_trellis_get_rows(ctx, dst);
+            break;
         case GGML_OP_CUSTOM:
             if (!ggml_cuda_op_internal(ctx, dst)) {
                 return false;
@@ -2764,6 +2771,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            cuda_ctx->fused_ahead.clear();
+            // the later allocation first (the pool frees in LIFO order)
+            ggml_cuda_trellis_situ_next_release(*cuda_ctx);
+            ggml_cuda_trellis_pending_release(*cuda_ctx);
+            cuda_ctx->trellis_pro_dst = nullptr;
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -2817,6 +2830,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                if (!cuda_ctx->fused_ahead.empty()) {
+                    auto it = std::find(cuda_ctx->fused_ahead.begin(), cuda_ctx->fused_ahead.end(), node);
+                    if (it != cuda_ctx->fused_ahead.end()) {
+                        cuda_ctx->fused_ahead.erase(it);
+                        continue;
+                    }
+                }
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -2861,6 +2882,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     try_launch_concurrent_event(node);
                }
             }
+            // a group member that no node ran (not expected): its split sums are dropped
+            GGML_ASSERT(cuda_ctx->trellis_pending.empty());
+            // the later allocation first (the pool frees in LIFO order)
+            ggml_cuda_trellis_situ_next_release(*cuda_ctx);
+            ggml_cuda_trellis_pending_release(*cuda_ctx);
+            cuda_ctx->trellis_pro_dst = nullptr;
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
@@ -4096,6 +4123,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_TRELLIS_MM:
+        case GGML_OP_TRELLIS_GET_ROWS:
+            return ggml_cuda_trellis_supported(op);
         case GGML_OP_CUSTOM:
             return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:

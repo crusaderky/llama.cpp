@@ -11,6 +11,9 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -13023,6 +13026,379 @@ void ggml_compute_forward_lightning_indexer(
                 // apply mask
                 dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
             }
+        }
+    }
+}
+
+// ggml_compute_forward_trellis_mm
+
+// rows of the radix-12 and radix-20 Hadamard factors, bit j set = +1 (Paley constructions, both symmetric)
+static const uint32_t trellis_h12[12] = {
+    0x00ffd, 0x00554, 0x00c37, 0x00691, 0x000df, 0x00a45, 0x00373, 0x00919, 0x00dc3, 0x00469, 0x0070f, 0x001a5,
+};
+static const uint32_t trellis_h20[20] = {
+    0xffffd, 0x55554, 0x0c3f7, 0xa6951, 0x30cdf, 0x9a645, 0xc307f, 0x69a15, 0x0fd0f, 0xa54a5,
+    0x33733, 0x99199, 0xc1fc3, 0x68569, 0xf430f, 0x529a5, 0xdcc33, 0x46699, 0x7f0c3, 0x15a69,
+};
+
+// orthonormal Walsh-Hadamard transform of one block of length 2^k, 12*2^k or 20*2^k: the radix factor is applied over the major index after the power-of-two transform of each length-2^k run
+static void trellis_fwht(float * x, int64_t len, float * tmp) {
+    int64_t radix = 1;
+    if (len % 12 == 0) {
+        radix = 12;
+    } else if (len % 20 == 0) {
+        radix = 20;
+    }
+    const int64_t p2 = len / radix;
+    for (int64_t r = 0; r < radix; ++r) {
+        float * y = x + r*p2;
+        for (int64_t h = 1; h < p2; h *= 2) {
+            for (int64_t i = 0; i < p2; i += 2*h) {
+                for (int64_t j = i; j < i + h; ++j) {
+                    const float a = y[j];
+                    const float b = y[j + h];
+                    y[j]     = a + b;
+                    y[j + h] = a - b;
+                }
+            }
+        }
+    }
+    if (radix > 1) {
+        const uint32_t * H = radix == 12 ? trellis_h12 : trellis_h20;
+        for (int64_t k = 0; k < p2; ++k) {
+            for (int64_t a = 0; a < radix; ++a) {
+                float acc = 0.0f;
+                for (int64_t c = 0; c < radix; ++c) {
+                    const float v = x[c*p2 + k];
+                    acc += (H[a] >> c) & 1 ? v : -v;
+                }
+                tmp[a] = acc;
+            }
+            for (int64_t a = 0; a < radix; ++a) {
+                x[a*p2 + k] = tmp[a];
+            }
+        }
+    }
+    const float s = 1.0f/sqrtf((float) len);
+    for (int64_t i = 0; i < len; ++i) {
+        x[i] *= s;
+    }
+}
+
+static void trellis_rot(float * x, int64_t dim, int64_t block, float * tmp) {
+    if (block <= 1) {
+        return;
+    }
+    for (int64_t i = 0; i < dim; i += block) {
+        trellis_fwht(x + i, block, tmp);
+    }
+}
+
+static inline float trellis_sign(const uint8_t * bits, int64_t i) {
+    return (bits[i >> 3] >> (7 - (i & 7))) & 1 ? 1.0f : -1.0f;
+}
+
+// the 16-bit state that starts at bit p of a tail-biting stream of n_bits bits
+static inline uint32_t trellis_state(const uint16_t * w, int64_t p, int64_t n_bits) {
+    uint32_t s = 0;
+    for (int k = 0; k < 16; ++k) {
+        int64_t q = p + k;
+        if (q >= n_bits) {
+            q -= n_bits;
+        }
+        s = (s << 1) | ((w[q >> 4] >> (15 - (q & 15))) & 1);
+    }
+    return s;
+}
+
+// decodes tile (a, b) of a trellis-coded matrix into out[16][16], gamma included
+// GGML_TRELLIS_KIND_VHASH: the 32-bit hash of a state, one byte per weight
+static inline uint32_t trellis_vhash(uint32_t s, uint32_t a0, uint32_t a1) {
+    return ((s*a0) >> 16) | ((s*a1) & 0xFFFF0000u);
+}
+
+static void trellis_decode_tile(const int32_t * d, const uint16_t * codes, const ggml_fp16_t * lut, float gamma,
+        int64_t tile, float * out) {
+    const int     kind   = d[0];
+    const int64_t bits   = d[1];
+    GGML_ASSERT(kind == GGML_TRELLIS_KIND_HASH || kind == GGML_TRELLIS_KIND_VHASH);
+    const int     V      = kind == GGML_TRELLIS_KIND_VHASH ? 4 : 1;
+    const int64_t steps  = 256/V;
+    const int64_t n_bits = steps*bits;
+    const uint16_t    * w = codes + (int64_t) (uint32_t) d[2] + tile*(n_bits/16);
+    const ggml_fp16_t * t = lut + (int64_t) (uint32_t) d[3];
+    for (int64_t i = 0; i < steps; ++i) {
+        const uint32_t s = trellis_state(w, i*bits, n_bits);
+        if (kind == GGML_TRELLIS_KIND_VHASH) {
+            const uint32_t h = trellis_vhash(s, (uint32_t) d[4], (uint32_t) d[5]);
+            for (int v = 0; v < 4; ++v) {
+                out[4*i + v] = GGML_CPU_FP16_TO_FP32(t[(h >> 8*v) & 255])*gamma;
+            }
+        } else {
+            const uint32_t i0 = ((s*(uint32_t) d[4]) & 0xFFFF) >> 10;
+            const uint32_t i1 = ((s*(uint32_t) d[5]) & 0xFFFF) >> 10;
+            out[i] = GGML_CPU_FP16_TO_FP32(t[i0 + i1])*gamma;
+        }
+    }
+}
+
+static void trellis_decode_nvfp4_row(const int32_t * d, const uint16_t * codes, int64_t m, int64_t n, int64_t r, float * out) {
+    static const float e2m1[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    const uint8_t * q = (const uint8_t *) (codes + (int64_t) (uint32_t) d[2]);
+    const uint8_t * s = q + m*n/2;
+    for (int64_t c = 0; c < n; ++c) {
+        const uint8_t b   = q[(r*n + c)/2];
+        const uint8_t nib = c & 1 ? b >> 4 : b & 15;
+        const float   v   = nib & 8 ? -e2m1[nib & 7] : e2m1[nib & 7];
+        out[c] = v*ggml_f8_e4m3_to_fp32(s[(r*n + c)/16]);
+    }
+}
+
+void ggml_compute_forward_trellis_mm(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * codes = dst->src[0];
+    const ggml_tensor * desc  = dst->src[1];
+    const ggml_tensor * gamma = dst->src[2];
+    const ggml_tensor * signs = dst->src[3];
+    const ggml_tensor * scale = dst->src[4];
+    const ggml_tensor * lut   = dst->src[5];
+    const ggml_tensor * x     = dst->src[6];
+    const ggml_tensor * ids   = dst->src[7];
+    const ggml_tensor * rbs   = dst->src[8];
+    const ggml_tensor * io    = dst->src[9];
+
+    const int64_t m       = ggml_get_op_params_i32(dst, 0);
+    const int64_t n_part  = ggml_get_op_params_i32(dst, 1);
+    const int64_t rot_in  = ggml_get_op_params_i32(dst, 2);
+    const int64_t rot_out = ggml_get_op_params_i32(dst, 3);
+
+    const int64_t n        = x->ne[0];
+    const int64_t n_x      = x->ne[1];
+    const int64_t n_used   = dst->ne[1];
+    const int64_t n_tokens = dst->ne[2];
+    const int64_t n_exp    = desc->ne[1]/n_part;
+    const int64_t n_slot   = n_used*n_tokens;
+    const int64_t Mb       = m/16;
+    const int64_t Nb       = n/16;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    // work: rotated inputs [n, n_part, n_slot], partial outputs [m, n_part, n_slot], slot lists, per-thread scratch
+    char    * wdata  = (char *) params->wdata;
+    float   * xr     = (float *) wdata;
+    float   * z      = xr + n*n_part*n_slot;
+    int64_t * counts = (int64_t *) (wdata + GGML_PAD(sizeof(float)*(n + m)*n_part*n_slot, sizeof(int64_t)));
+    int64_t * lists  = counts + n_exp;
+    float   * tmp    = (float *) (lists + n_exp*n_slot) + ith*(std::max(m, n) + 16*16 + 32);
+    float   * tile   = tmp + 32;
+
+    auto expert_of = [&](int64_t slot) -> int64_t {
+        if (!ids) {
+            return 0;
+        }
+        const int64_t s = slot % n_used;
+        const int64_t t = slot / n_used;
+        const int32_t e = *(const int32_t *) ((const char *) ids->data + s*ids->nb[0] + t*ids->nb[1]);
+        GGML_ASSERT(e >= 0 && e < n_exp);
+        return e;
+    };
+
+    auto mat = [&](int64_t i) { return (const int32_t *) ((const char *) desc->data + i*desc->nb[1]); };
+    // io scales of expert e: n input scales, then m output scales per part
+    auto io_of = [&](int64_t e) { return io ? (const float *) ((const char *) io->data + e*io->nb[1]) : nullptr; };
+
+    if (ith == 0) {
+        memset(counts, 0, n_exp*sizeof(int64_t));
+        for (int64_t slot = 0; slot < n_slot; ++slot) {
+            const int64_t e = expert_of(slot);
+            lists[e*n_slot + counts[e]++] = slot;
+        }
+    }
+
+    // phase 1: xr = H_in(su * in * x) per slot and part
+    for (int64_t i = ith; i < n_slot*n_part; i += nth) {
+        const int64_t slot = i / n_part;
+        const int64_t p    = i % n_part;
+        const int64_t e    = expert_of(slot);
+        const int64_t im   = e*n_part + p;
+        const float * xs   = (const float *) ((const char *) x->data + (slot % n_used % n_x)*x->nb[1] + (slot / n_used)*x->nb[2]);
+        const float * si   = io_of(e);
+        float       * xo   = xr + (slot*n_part + p)*n;
+        for (int64_t c = 0; c < n; ++c) {
+            xo[c] = si ? xs[c]*si[c] : xs[c];
+        }
+        if (mat(im)[0] == GGML_TRELLIS_KIND_NVFP4) {
+            continue;
+        }
+        const uint8_t * su = (const uint8_t *) signs->data + im*signs->nb[1];
+        for (int64_t c = 0; c < n; ++c) {
+            xo[c] *= trellis_sign(su, c);
+        }
+        trellis_rot(xo, n, rot_in, tmp);
+    }
+
+    ggml_barrier(params->threadpool);
+
+    // phase 2: z = T xr, one work item per (matrix, 16-row strip)
+    const int64_t n_items = n_exp*n_part*Mb;
+    for (int64_t it = ith; it < n_items; it += nth) {
+        const int64_t im = it / Mb;
+        const int64_t a  = it % Mb;
+        const int64_t e  = im / n_part;
+        const int64_t p  = im % n_part;
+        const int64_t cnt = counts[e];
+        if (cnt == 0) {
+            continue;
+        }
+        const int32_t * d = mat(im);
+        const int64_t * L = lists + e*n_slot;
+        for (int64_t k = 0; k < cnt; ++k) {
+            memset(z + (L[k]*n_part + p)*m + a*16, 0, 16*sizeof(float));
+        }
+        if (d[0] == GGML_TRELLIS_KIND_NVFP4) {
+            for (int64_t i = 0; i < 16; ++i) {
+                trellis_decode_nvfp4_row(d, (const uint16_t *) codes->data, m, n, a*16 + i, tmp + 32);
+                for (int64_t k = 0; k < cnt; ++k) {
+                    const float * xo = xr + (L[k]*n_part + p)*n;
+                    float acc = 0.0f;
+                    for (int64_t c = 0; c < n; ++c) {
+                        acc += tmp[32 + c]*xo[c];
+                    }
+                    z[(L[k]*n_part + p)*m + a*16 + i] = acc;
+                }
+            }
+            continue;
+        }
+        const ggml_fp16_t * g = (const ggml_fp16_t *) ((const char *) gamma->data + im*gamma->nb[1]);
+        for (int64_t b = 0; b < Nb; ++b) {
+            const int64_t s  = a + b;
+            const int64_t wv = d[6] == 1 ? b : s <= Nb - 1 ? Mb + Nb - 1 - s : Mb + Nb - 2 - s;
+            trellis_decode_tile(d, (const uint16_t *) codes->data, (const ggml_fp16_t *) lut->data,
+                    GGML_CPU_FP16_TO_FP32(g[wv]), a*Nb + b, tile);
+            if (rbs) {
+                const int64_t gw = n/rbs->ne[0];
+                for (int64_t i = 0; i < 16; ++i) {
+                    const float f = ((const float *) rbs->data)[(a*16 + i)*rbs->ne[0] + (b*16)/gw];
+                    for (int64_t j = 0; j < 16; ++j) {
+                        tile[i*16 + j] *= f;
+                    }
+                }
+            }
+            for (int64_t k = 0; k < cnt; ++k) {
+                const float * xo = xr + (L[k]*n_part + p)*n + b*16;
+                float       * zo = z  + (L[k]*n_part + p)*m + a*16;
+                for (int64_t i = 0; i < 16; ++i) {
+                    float acc = 0.0f;
+                    for (int64_t j = 0; j < 16; ++j) {
+                        acc += tile[i*16 + j]*xo[j];
+                    }
+                    zo[i] += acc;
+                }
+            }
+        }
+    }
+
+    ggml_barrier(params->threadpool);
+
+    // phase 3: dst = scale * sv * H_out(z) * out
+    for (int64_t i = ith; i < n_slot*n_part; i += nth) {
+        const int64_t slot = i / n_part;
+        const int64_t p    = i % n_part;
+        const int64_t e    = expert_of(slot);
+        const int64_t im   = e*n_part + p;
+        float * zo = z + (slot*n_part + p)*m;
+        float * yo = (float *) ((char *) dst->data + (slot % n_used)*dst->nb[1] + (slot / n_used)*dst->nb[2]) + p*m;
+        const float sc = ((const float *) scale->data)[im];
+        if (mat(im)[0] == GGML_TRELLIS_KIND_NVFP4) {
+            for (int64_t r = 0; r < m; ++r) {
+                yo[r] = sc*zo[r];
+            }
+        } else {
+            trellis_rot(zo, m, rot_out, tmp);
+            const uint8_t * sv = (const uint8_t *) signs->data + im*signs->nb[1] + n/8;
+            for (int64_t r = 0; r < m; ++r) {
+                yo[r] = sc*zo[r]*trellis_sign(sv, r);
+            }
+        }
+        if (const float * so = io_of(e)) {
+            for (int64_t r = 0; r < m; ++r) {
+                yo[r] *= so[n + p*m + r];
+            }
+        }
+    }
+}
+
+// ggml_compute_forward_trellis_get_rows
+
+void ggml_compute_forward_trellis_get_rows(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * codes = dst->src[0];
+    const ggml_tensor * rows  = dst->src[1];
+    const ggml_tensor * desc  = dst->src[2];
+    const ggml_tensor * scale = dst->src[3];
+    const ggml_tensor * signs = dst->src[4];
+    const ggml_tensor * lut   = dst->src[5];
+    const ggml_tensor * ids   = dst->src[6];
+
+    const int64_t n       = ggml_get_op_params_i32(dst, 0);
+    const int64_t chunk   = ggml_get_op_params_i32(dst, 1);
+    const int64_t n_chunk = n/chunk;
+    const int64_t n_rows  = rows->ne[1];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    float * buf = (float *) params->wdata + ith*(2*n + n_chunk*n_chunk + 32);
+    float * dct = buf + 2*n;
+    float * tmp = dct + n_chunk*n_chunk;
+
+    // orthonormal DCT-II basis, dct[k*n_chunk + i] = c_k cos(pi k (i + 1/2) / n_chunk)
+    for (int64_t k = 0; k < n_chunk; ++k) {
+        const double ck = k == 0 ? sqrt(1.0/n_chunk) : sqrt(2.0/n_chunk);
+        for (int64_t i = 0; i < n_chunk; ++i) {
+            dct[k*n_chunk + i] = (float) (ck*cos(acos(-1.0)*k*(i + 0.5)/n_chunk));
+        }
+    }
+
+    const uint16_t    * w16 = (const uint16_t *) codes->data;
+    const ggml_fp16_t * tab = (const ggml_fp16_t *) lut->data;
+    const uint8_t     * sg  = (const uint8_t *) signs->data;
+
+    for (int64_t t = ith; t < ids->ne[0]; t += nth) {
+        const int32_t v = *(const int32_t *) ((const char *) ids->data + t*ids->nb[0]);
+        GGML_ASSERT(v >= 0 && v < n_rows);
+        const int32_t * ri = (const int32_t *) rows->data + 2*v;
+        const int32_t * d  = (const int32_t *) ((const char *) desc->data + ri[1]*desc->nb[1]);
+        const int64_t bits   = d[1];
+        const int64_t n_bits = chunk*bits;
+        const ggml_fp16_t * tb = tab + (int64_t) (uint32_t) d[3];
+        const float rs = GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) scale->data)[v]);
+        float * hat = buf;
+        for (int64_t c = 0; c < n_chunk; ++c) {
+            const uint16_t * w = w16 + (int64_t) (uint32_t) ri[0] + c*(n_bits/16);
+            for (int64_t i = 0; i < chunk; ++i) {
+                const uint32_t st = trellis_state(w, i*bits, n_bits);
+                const uint32_t i0 = ((st*(uint32_t) d[4]) & 0xFFFF) >> 10;
+                const uint32_t i1 = ((st*(uint32_t) d[5]) & 0xFFFF) >> 10;
+                hat[c*chunk + i] = GGML_CPU_FP16_TO_FP32(tb[i0 + i1])*rs;
+            }
+        }
+        float * y = (float *) ((char *) dst->data + t*dst->nb[1]);
+        for (int64_t j = 0; j < n_chunk; ++j) {
+            for (int64_t i = 0; i < chunk; ++i) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < n_chunk; ++k) {
+                    acc += dct[k*n_chunk + j]*hat[k*chunk + i];
+                }
+                y[j*chunk + i] = acc;
+            }
+        }
+        trellis_rot(y, n, chunk, tmp);
+        for (int64_t c = 0; c < n; ++c) {
+            y[c] *= trellis_sign(sg, c);
         }
     }
 }
