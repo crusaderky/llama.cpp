@@ -689,6 +689,20 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
     }
 }
 
+// Types that use nwarps rows per block beyond the small K range on Hopper, see should_use_small_k.
+static constexpr __host__ bool mmvq_small_k_hopper(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
     if (table_id == MMVQ_PARAMETERS_RDNA2) {
         switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
@@ -1369,6 +1383,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
                 GGML_CUDA_CC_IS_RDNA(cc)) {
             use = false;
+        }
+
+        // Hopper (measured on H100 and H200): nwarps rows per block is faster for most longer-K shapes with at least 2048 rows. Q8_0: at most 3 K loop iterations.
+        // rows % nwarps == 0: rows are read without a bounds check.
+        if (cc == GGML_CUDA_CC_HOPPER && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_HOPPER && mmvq_small_k_hopper(type) &&
+                c_ncols_dst == 1 && !has_ids && nrows_x >= 2048 && nrows_x % nwarps == 0 &&
+                (type != GGML_TYPE_Q8_0 || blocks_per_row_x <= 3 * nwarps * blocks_per_iter_1warp)) {
+            use = true;
         }
 
         return use;
