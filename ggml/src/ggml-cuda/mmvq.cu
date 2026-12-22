@@ -520,6 +520,10 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 }
 
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5 && small_k) {
+        // Two rows per block limits register pressure on the six-MP RDNA3.5 parts.
+        return 2;
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
@@ -689,8 +693,8 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
     }
 }
 
-// Types that use nwarps rows per block beyond the small K range on Hopper, see should_use_small_k.
-static constexpr __host__ bool mmvq_small_k_hopper(ggml_type type) {
+// Types that use nwarps rows per block beyond the small K range on Hopper and RDNA3.5, see should_use_small_k.
+static constexpr __host__ bool mmvq_small_k_multi_row(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q8_0:
@@ -704,6 +708,9 @@ static constexpr __host__ bool mmvq_small_k_hopper(ggml_type type) {
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5 && small_k && ncols_dst == 1) {
+        return nwarps;
+    }
     if (table_id == MMVQ_PARAMETERS_RDNA2) {
         switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
             case 2:
@@ -1354,7 +1361,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const auto should_use_small_k = [&](int c_ncols_dst) {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration.
-        const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+        const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id, GGML_CUDA_CC_IS_RDNA3_5(cc));
         bool       use    = nwarps > 1 && blocks_per_row_x <= nwarps * blocks_per_iter_1warp;
 
         constexpr std::array<ggml_type, 2> iq_slow_turing = {
@@ -1385,9 +1392,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
             use = false;
         }
 
-        // Hopper (measured on H100 and H200): nwarps rows per block is faster for most longer-K shapes with at least 2048 rows. Q8_0: at most 3 K loop iterations.
-        // rows % nwarps == 0: rows are read without a bounds check.
-        if (cc == GGML_CUDA_CC_HOPPER && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_HOPPER && mmvq_small_k_hopper(type) &&
+        // Hopper and RDNA3.5: use multiple rows per block for longer-K shapes with at least 2048 rows.
+        // Q8_0 is limited to 3 K loop iterations. rows % nwarps == 0 because rows are read without a bounds check.
+        const bool multi_row_arch = (cc == GGML_CUDA_CC_HOPPER && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_HOPPER) ||
+                                    GGML_CUDA_CC_IS_RDNA3_5(cc);
+        if (multi_row_arch && mmvq_small_k_multi_row(type) &&
                 c_ncols_dst == 1 && !has_ids && nrows_x >= 2048 && nrows_x % nwarps == 0 &&
                 (type != GGML_TYPE_Q8_0 || blocks_per_row_x <= 3 * nwarps * blocks_per_iter_1warp)) {
             use = true;
