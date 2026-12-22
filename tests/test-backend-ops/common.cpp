@@ -1060,6 +1060,7 @@ test_group test_op_group(ggml_op op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_OUT_PROD:
+        case GGML_OP_TRELLIS_MM:
             return TEST_GROUP_GEMM;
         case GGML_OP_CONV_2D:
         case GGML_OP_CONV_3D:
